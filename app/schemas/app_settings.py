@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 DEFAULT_STORAGE_PATH = "./storage"
 DEFAULT_MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024
@@ -93,18 +93,6 @@ class AppSettingsUpdate(BaseModel):
     telemetry_enabled: bool | None = None
     extra_settings_jsonb: dict[str, Any] | None = None
 
-    @field_validator("llm_model")
-    @classmethod
-    def llm_model_must_be_supported(cls, value: str | None) -> str | None:
-        """Reject model identifiers not in the supported allow-list."""
-        if value is not None and value not in SUPPORTED_LLM_MODELS:
-            sorted_models = sorted(SUPPORTED_LLM_MODELS)
-            raise ValueError(
-                f"Unsupported llm_model '{value}'. "
-                f"Supported values: {sorted_models}"
-            )
-        return value
-
 
 class AppSettingsRead(AppSettingsBase):
     """Schema for reading app settings, including DB-generated fields."""
@@ -114,3 +102,22 @@ class AppSettingsRead(AppSettingsBase):
     id: uuid.UUID
     created_at: datetime
     updated_at: datetime
+
+
+class OllamaModelsRead(BaseModel):
+    """Installed model IDs on the configured Ollama instance."""
+
+    models: list[str]
+
+
+class OllamaUnavailableDetail(BaseModel):
+    """Details of a retryable Ollama discovery failure."""
+
+    code: Literal["ollama_unavailable"] = "ollama_unavailable"
+    message: str = "Could not discover installed Ollama models. Try again."
+
+
+class OllamaUnavailableResponse(BaseModel):
+    """FastAPI error response for unavailable Ollama discovery."""
+
+    detail: OllamaUnavailableDetail
