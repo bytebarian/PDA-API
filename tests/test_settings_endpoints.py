@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncGenerator, Generator
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, Mock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+import app.models  # noqa: F401 – ensure all models are registered
 from app.core.config import Settings, get_settings
 from app.db.base import Base
 from app.db.session import get_db
@@ -23,12 +27,29 @@ from app.schemas.app_settings import (
 )
 from app.services.settings_service import SettingsService
 
-import app.models  # noqa: F401 – ensure all models are registered
+DISCOVERED_MODEL = "team/custom-model:Q4_K_M"
 
 
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def ollama_tags(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    handler = Mock(
+        return_value=httpx.Response(
+            200,
+            json={"models": [{"model": model} for model in (*SUPPORTED_LLM_MODELS, DISCOVERED_MODEL)]},
+        )
+    )
+    client_class = httpx.AsyncClient
+
+    def mock_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        return client_class(*args, **kwargs, transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(httpx, "AsyncClient", mock_client)
+    return handler
 
 
 @pytest.fixture
@@ -187,21 +208,8 @@ async def test_settings_service_update_persists_in_new_session(tmp_path: Path) -
 # ---------------------------------------------------------------------------
 
 
-def test_app_settings_update_rejects_unsupported_model() -> None:
-    import pytest
-    from pydantic import ValidationError
-
-    with pytest.raises(ValidationError) as exc_info:
-        AppSettingsUpdate(llm_model="gpt-4o-mini")
-
-    errors = exc_info.value.errors()
-    assert any("llm_model" in str(e["loc"]) for e in errors)
-
-
-def test_app_settings_update_accepts_all_supported_models() -> None:
-    for model in SUPPORTED_LLM_MODELS:
-        update = AppSettingsUpdate(llm_model=model)
-        assert update.llm_model == model
+def test_app_settings_update_accepts_discovered_model() -> None:
+    assert AppSettingsUpdate(llm_model=DISCOVERED_MODEL).llm_model == DISCOVERED_MODEL
 
 
 def test_app_settings_update_accepts_none_llm_model() -> None:
@@ -253,9 +261,15 @@ def test_patch_settings_updates_llm_model(api_client: TestClient) -> None:
     assert response.json()["llm_model"] == "llama3.2:3b"
 
 
-def test_patch_settings_rejects_unsupported_model(api_client: TestClient) -> None:
-    response = api_client.patch("/settings", json={"llm_model": "gpt-4o-mini"})
+def test_patch_settings_rejects_unknown_model_without_saving(api_client: TestClient) -> None:
+    before = api_client.get("/settings").json()
+    response = api_client.patch(
+        "/settings", json={"llm_model": "unknown:tag", "telemetry_enabled": True}
+    )
     assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "llm_model"]
+    assert response.json()["detail"][0]["type"] == "model_not_installed"
+    assert api_client.get("/settings").json() == before
 
 
 def test_patch_settings_rejects_empty_model_string(api_client: TestClient) -> None:
@@ -264,7 +278,7 @@ def test_patch_settings_rejects_empty_model_string(api_client: TestClient) -> No
 
 
 @pytest.mark.parametrize("model", sorted(SUPPORTED_LLM_MODELS))
-def test_patch_settings_accepts_all_supported_models(
+def test_patch_settings_accepts_installed_models(
     api_client: TestClient, model: str
 ) -> None:
     response = api_client.patch("/settings", json={"llm_model": model})
@@ -278,6 +292,96 @@ def test_patch_settings_persists_across_get(api_client: TestClient) -> None:
     assert get_response.json()["llm_model"] == "gemma3:1b"
 
 
+def test_discovery_uses_the_configured_ollama_instance(
+    api_client: TestClient, api_settings: Settings, ollama_tags: Mock
+) -> None:
+    inventories = {
+        "http://ollama-one:11434/api/tags": [
+            {"name": DISCOVERED_MODEL},
+            {"model": "alpha:latest"},
+            {"model": DISCOVERED_MODEL, "name": DISCOVERED_MODEL},
+        ],
+        "http://ollama-two:11434/ollama/api/tags": [{"model": "other:latest"}],
+    }
+
+    def get_inventory(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        return httpx.Response(200, json={"models": inventories[str(request.url)]})
+
+    ollama_tags.side_effect = get_inventory
+    api_settings.ollama_base_url = "http://ollama-one:11434/"
+    response = api_client.get("/settings/ollama/models")
+    assert response.status_code == 200
+    assert response.json() == {"models": ["alpha:latest", DISCOVERED_MODEL]}
+
+    api_settings.ollama_base_url = "http://ollama-two:11434/ollama/"
+    response = api_client.get("/settings/ollama/models")
+    assert response.status_code == 200
+    assert response.json() == {"models": ["other:latest"]}
+
+
+def test_empty_inventory_preserves_saved_model(
+    api_client: TestClient, ollama_tags: Mock
+) -> None:
+    before = api_client.get("/settings").json()
+    ollama_tags.return_value = httpx.Response(200, json={"models": []})
+    response = api_client.get("/settings/ollama/models")
+    assert response.status_code == 200
+    assert response.json() == {"models": []}
+    assert api_client.get("/settings").json() == before
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.ReadTimeout("Ollama timed out"),
+        httpx.ConnectError("Ollama is unreachable"),
+        httpx.Response(502),
+        httpx.Response(200, text="invalid JSON"),
+        httpx.Response(200, json={}),
+        httpx.Response(200, json={"models": {}}),
+        httpx.Response(200, json={"models": [{"model": "   "}]}),
+        httpx.Response(200, json={"models": [{"model": 123}]}),
+    ],
+)
+def test_discovery_reports_unusable_inventory(
+    api_client: TestClient, ollama_tags: Mock, failure: Exception | httpx.Response
+) -> None:
+    if isinstance(failure, Exception):
+        ollama_tags.side_effect = failure
+    else:
+        ollama_tags.return_value = failure
+
+    response = api_client.get("/settings/ollama/models")
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "ollama_unavailable"
+
+
+def test_outage_only_blocks_model_changes(api_client: TestClient, ollama_tags: Mock) -> None:
+    saved = api_client.patch("/settings", json={"llm_model": DISCOVERED_MODEL})
+    assert saved.status_code == 200
+    ollama_tags.reset_mock()
+    ollama_tags.side_effect = httpx.ConnectError("Ollama is offline")
+
+    assert api_client.get("/settings").json() == saved.json()
+    assert api_client.patch("/settings", json={"chunk_size": 1100}).status_code == 200
+    unchanged = api_client.patch(
+        "/settings", json={"llm_model": DISCOVERED_MODEL, "chunk_size": 1200}
+    )
+    assert unchanged.status_code == 200
+    assert unchanged.json()["chunk_size"] == 1200
+    assert api_client.patch("/settings", json={"llm_model": None}).json() == unchanged.json()
+    ollama_tags.assert_not_called()
+
+    rejected = api_client.patch(
+        "/settings", json={"llm_model": "alpha:latest", "chunk_size": 1300}
+    )
+    assert rejected.status_code == 503
+    assert rejected.json()["detail"]["code"] == "ollama_unavailable"
+    assert api_client.get("/settings").json() == unchanged.json()
+    ollama_tags.assert_called_once()
+
+
 # ---------------------------------------------------------------------------
 # Chat model resolution from persisted settings
 # ---------------------------------------------------------------------------
@@ -286,16 +390,16 @@ def test_patch_settings_persists_across_get(api_client: TestClient) -> None:
 @pytest.mark.asyncio
 async def test_chat_uses_persisted_model_when_no_request_override(
     db_session: AsyncSession,
+    api_client: TestClient,
 ) -> None:
     from app.adapters.llm.mock import MockChatModelProvider
     from app.schemas.chat import ChatAskRequest
     from app.schemas.hybrid_search import HybridSearchResponse, HybridSearchResult
     from app.services.chat_service import ChatService
-    import uuid
 
-    # Persist a non-default model
-    service = SettingsService(db_session)
-    await service.update_settings(AppSettingsUpdate(llm_model="llama3.2:3b"))
+    saved = api_client.patch("/settings", json={"llm_model": DISCOVERED_MODEL})
+    assert saved.status_code == 200
+    assert api_client.get("/settings").json()["llm_model"] == DISCOVERED_MODEL
 
     captured: list[str] = []
 
@@ -356,7 +460,7 @@ async def test_chat_uses_persisted_model_when_no_request_override(
     await chat_svc.ask_question(ChatAskRequest(question="What does the doc say?"))
 
     # Model resolved from persisted settings, not env default
-    assert captured == ["llama3.2:3b"]
+    assert captured == [DISCOVERED_MODEL]
 
 
 @pytest.mark.asyncio
@@ -367,7 +471,6 @@ async def test_chat_request_model_override_takes_precedence(
     from app.schemas.chat import ChatAskRequest
     from app.schemas.hybrid_search import HybridSearchResponse, HybridSearchResult
     from app.services.chat_service import ChatService
-    import uuid
 
     # Persist one model
     service = SettingsService(db_session)
@@ -446,8 +549,6 @@ async def test_chat_rejects_unsupported_request_model(
     from app.schemas.chat import ChatAskRequest
     from app.schemas.hybrid_search import HybridSearchResponse, HybridSearchResult
     from app.services.chat_service import ChatModelNotSupportedError, ChatService
-    import uuid
-    import pytest
 
     chunk_id = uuid.uuid4()
     document_id = uuid.uuid4()
@@ -512,7 +613,6 @@ async def test_chat_falls_back_to_env_default_when_no_db_row(
     from app.schemas.chat import ChatAskRequest
     from app.schemas.hybrid_search import HybridSearchResponse, HybridSearchResult
     from app.services.chat_service import ChatService
-    import uuid
 
     captured: list[str] = []
 

@@ -209,6 +209,13 @@ sequenceDiagram
 | `/chat/ask` | POST | chat | Retrieve context, call chat model, return answer with citations. |
 | `/reports/generate` | POST | reports | Retrieve context, call model with report prompt, return markdown with citations. |
 | `/citations/build` | POST | citations | Build normalized citations from sources and optional answer text. |
+| `/settings` | GET | settings | Read the saved application settings. |
+| `/settings` | PATCH | settings | Update supplied settings fields and validate changed model IDs against Ollama. |
+| `/settings/ollama/models` | GET | settings | List the installed model IDs on the Ollama instance configured by `PDA_OLLAMA_BASE_URL`. |
+
+Model discovery returns a sorted, deduplicated list of exact tags, such as `{"models":["llama3.2:3b"]}`. An Ollama instance with no installed models returns HTTP 200 with `{"models":[]}`. Failed discovery returns HTTP 503 with `detail.code` set to `ollama_unavailable` and a retry message.
+
+A Settings PATCH that requests an uninstalled model returns HTTP 422. If validation cannot reach Ollama or read its inventory, the PATCH returns HTTP 503. Both errors leave saved settings intact. Settings reads and patches that keep the current model work independently of discovery.
 
 ## 7. Domain and persistence model
 
